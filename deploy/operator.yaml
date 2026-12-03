@@ -1,0 +1,91 @@
+# The operator in the cluster, in its own namespace. Its service account may
+# do only what it does: read and delete Sandboxes, patch their status, and
+# read, create and patch namespaces, limit ranges and quotas (server-side
+# apply is a patch, and a create when the object is not there). It cannot
+# delete a namespace: Kubernetes collects them through their owner references.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: limen-sandbox-system
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sandbox-operator
+  namespace: limen-sandbox-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: limen-sandbox-operator
+rules:
+  - apiGroups: [limen.dev]
+    resources: [sandboxes]
+    verbs: [get, list, watch, delete]
+  - apiGroups: [limen.dev]
+    resources: [sandboxes/status]
+    verbs: [patch]
+  # RBAC cannot limit these to the sandboxes' own namespaces
+  - apiGroups: [""]
+    resources: [namespaces, limitranges, resourcequotas]
+    verbs: [get, list, watch, create, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: limen-sandbox-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: limen-sandbox-operator
+subjects:
+  - kind: ServiceAccount
+    name: sandbox-operator
+    namespace: limen-sandbox-system
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: sandbox-operator
+  namespace: limen-sandbox-system
+  labels:
+    app.kubernetes.io/name: sandbox-operator
+spec:
+  replicas: 1
+  # one at a time: the operator has no leader election
+  strategy: { type: Recreate }
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: sandbox-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: sandbox-operator
+    spec:
+      serviceAccountName: sandbox-operator
+      securityContext:
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: operator
+          image: limen-sandbox-operator:dev
+          imagePullPolicy: IfNotPresent
+          # the API server's address, the service account directory and the
+          # two variables naming the address: nothing else
+          args:
+            - --grant
+            - net=$(KUBERNETES_SERVICE_HOST):$(KUBERNETES_SERVICE_PORT)
+            - --grant
+            - fs=/var/run/secrets/kubernetes.io/serviceaccount:ro
+            - --grant
+            - env=KUBERNETES_SERVICE_HOST
+            - --grant
+            - env=KUBERNETES_SERVICE_PORT
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
