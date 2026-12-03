@@ -1,0 +1,32 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+env:
+  LIMEN_VERSION: 0.8.10
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Limen
+        run: |
+          base=https://github.com/AlfonsoCampodonico/homebrew-limen/releases/download/v$LIMEN_VERSION
+          curl -fsSLO "$base/limen_${LIMEN_VERSION}_amd64.deb"
+          curl -fsSL "$base/SHA256SUMS" | grep "  limen_${LIMEN_VERSION}_amd64.deb\$" | sha256sum -c -
+          sudo apt-get update
+          sudo apt-get install -y "./limen_${LIMEN_VERSION}_amd64.deb"
+      - run: limen fmt --check main.lmn
+      - run: limen test main.lmn
+      - run: limen test --native main.lmn
+      - run: git diff --exit-code limen.lock
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker build -t limen-sandbox-operator:dev .
