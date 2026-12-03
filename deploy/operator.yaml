@@ -67,7 +67,7 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: operator
-          image: limen-sandbox-operator:dev
+          image: ghcr.io/alfonsocampodonico/limen-sandbox-operator:v0.1.0
           imagePullPolicy: IfNotPresent
           # the API server's address, the service account directory and the
           # two variables naming the address: nothing else

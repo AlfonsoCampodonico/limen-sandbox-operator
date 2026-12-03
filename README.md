@@ -21,20 +21,17 @@ in its status.
 
 ## Try it
 
-With [kind](https://kind.sigs.k8s.io):
+In any cluster, such as one from [kind](https://kind.sigs.k8s.io):
 
 ```sh
-kind create cluster
-docker build -t limen-sandbox-operator:dev .
-kind load docker-image limen-sandbox-operator:dev
 kubectl apply -f deploy/crd.yaml -f deploy/operator.yaml
 kubectl wait --for=condition=established crd/sandboxes.limen.dev
 kubectl apply -f deploy/sample.yaml
 kubectl get sandboxes
 ```
 
-Elsewhere, push the image to a registry your cluster can pull from and set it
-in `deploy/operator.yaml`.
+The image is `ghcr.io/alfonsocampodonico/limen-sandbox-operator`, for amd64 and
+arm64, published for each tag.
 
 ## What it may do
 
@@ -50,7 +47,8 @@ Needs Limen 0.8.10 or later.
 limen test main.lmn
 ```
 
-The tests need neither a cluster nor a clock. The comment at the top of
+`docker build -t limen-sandbox-operator:dev .` builds the image; set it in
+`deploy/operator.yaml` to try it. The tests need neither a cluster nor a clock. The comment at the top of
 `main.lmn` shows how to run it from outside a cluster.
 
 ## License
