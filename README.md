@@ -41,7 +41,7 @@ environment variables; its ClusterRole cannot delete a namespace.
 
 ## Developing
 
-Needs Limen 0.8.10 or later.
+Needs Limen 0.8.11 or later.
 
 ```sh
 limen test main.lmn

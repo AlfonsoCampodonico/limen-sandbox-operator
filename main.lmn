@@ -287,18 +287,25 @@ enum Event {
     Ended(Str),
 }
 
+// A watch line, as much of it as the loop reads.
+struct WatchLine {
+    kind: Option[Str] @key("type"),
+    object: Option[WatchObject],
+}
+
+struct WatchObject {
+    message: Option[Str],
+}
+
 fn event(line: Str) -> Event {
-    let v = match json.parse(line) {
-        Ok(v) => v,
-        Err(_) => { return Ended("a line that is not JSON") },
-    }
-    match (v.get("type") ?? json.Null).as_str() {
-        Some("ERROR") => {
-            let object = v.get("object") ?? json.Null
-            Ended((object.get("message") ?? json.Null).as_str() ?? "an error from the API server")
+    let parsed: Result[WatchLine, Str] = json.decode(line)
+    match parsed {
+        Err(_) => Ended("a line that is not a watch event"),
+        Ok(w) => match w.kind {
+            Some("ERROR") => Ended(w.object?.message ?? "an error from the API server"),
+            Some("BOOKMARK") => Bookmark,
+            _ => Change,
         },
-        Some("BOOKMARK") => Bookmark,
-        _ => Change,
     }
 }
 
@@ -398,8 +405,14 @@ fn at(hour: Int, minute: Int) -> Int {
 }
 
 test "a sandbox from the API" {
-    let text = "\{\"apiVersion\":\"limen.dev/v1\",\"kind\":\"Sandbox\",\"metadata\":\{\"name\":\"a\",\"uid\":\"uid-1\",\"creationTimestamp\":\"2026-12-03T10:00:00Z\"\},\"spec\":\{\"ttlMinutes\":30,\"cpu\":\"2\",\"memory\":\"1Gi\",\"pods\":5,\"containerCpu\":\"200m\",\"containerMemory\":\"128Mi\"\}\}"
-    assert_eq(json.from_value(json.parse(text) ?? json.Null), Ok(sample("a")))
+    let text = `{
+        "apiVersion": "limen.dev/v1",
+        "kind": "Sandbox",
+        "metadata": {"name": "a", "uid": "uid-1", "creationTimestamp": "2026-12-03T10:00:00Z"},
+        "spec": {"ttlMinutes": 30, "cpu": "2", "memory": "1Gi", "pods": 5, "containerCpu": "200m", "containerMemory": "128Mi"}
+    }`
+    let got: Result[Sandbox, Str] = json.decode(text)
+    assert_eq(got, Ok(sample("a")))
 }
 
 test "step" for (s, now, want) in [
@@ -423,10 +436,11 @@ test "the objects" {
 }
 
 test "watch events" for (line, want) in [
-    ("\{\"type\":\"MODIFIED\",\"object\":\{\"type\":\"ERROR\"\}\}", Change),
-    ("\{\"type\": \"ERROR\",\"object\":\{\"message\":\"too old\"\}\}", Ended("too old")),
-    ("\{\"type\":\"BOOKMARK\"\}", Bookmark),
-    ("not json", Ended("a line that is not JSON")),
+    (`{"type": "MODIFIED", "object": {"type": "ERROR"}}`, Change),
+    (`{"type": "ERROR", "object": {"message": "too old"}}`, Ended("too old")),
+    (`{"type": "ERROR", "object": {}}`, Ended("an error from the API server")),
+    (`{"type": "BOOKMARK"}`, Bookmark),
+    ("not json", Ended("a line that is not a watch event")),
 ] {
     assert_eq(event(line), want)
 }
