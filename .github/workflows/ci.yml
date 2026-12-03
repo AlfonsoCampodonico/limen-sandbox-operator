@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  LIMEN_VERSION: 0.8.10
+  LIMEN_VERSION: 0.8.11
 jobs:
   test:
     runs-on: ubuntu-24.04
