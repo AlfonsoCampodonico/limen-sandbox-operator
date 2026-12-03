@@ -1,0 +1,6 @@
+[package]
+name = "sandbox_operator"
+description = "A Kubernetes operator that gives out temporary namespaces"
+
+[dependencies]
+k8s = { git = "https://github.com/AlfonsoCampodonico/limen-k8s.git", tag = "v0.1.0" }

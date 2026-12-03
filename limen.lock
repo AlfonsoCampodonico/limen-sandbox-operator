@@ -1,0 +1,2 @@
+# limen.lock: the exact version of each git dependency, and the C libraries of each trusted one, written by limen. Commit it.
+k8s https://github.com/AlfonsoCampodonico/limen-k8s.git tag:v0.1.0 69e87c2160b47c5c6cb6537ee9dae8a1a294113e blake2b:644c0d6140f9342e9aa4c3d032d3e278aca8df1c0179991b917068da05f801cd
