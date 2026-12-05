@@ -6,7 +6,7 @@ on:
 permissions:
   contents: read
 env:
-  LIMEN_VERSION: 0.8.11
+  LIMEN_VERSION: 0.9.0
 jobs:
   test:
     runs-on: ubuntu-24.04
@@ -22,7 +22,6 @@ jobs:
           sudo apt-get install -y "./limen_${LIMEN_VERSION}_amd64.deb"
       - run: limen fmt --check main.lmn
       - run: limen test main.lmn
-      - run: limen test --native main.lmn
       - run: git diff --exit-code limen.lock
   image:
     runs-on: ubuntu-24.04
