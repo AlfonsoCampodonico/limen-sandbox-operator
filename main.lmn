@@ -279,58 +279,45 @@ fn watched() -> List[Str] {
     ]
 }
 
-// What a watch line means to the loop: an ERROR event is the API server
-// ending the watch, and a BOOKMARK only marks a version.
-enum Event {
-    Change,
-    Bookmark,
-    Ended(Str),
-}
-
 // A watch line, as much of it as the loop reads.
 struct WatchLine {
     kind: Option[Str] @key("type"),
-    object: Option[WatchObject],
 }
 
-struct WatchObject {
-    message: Option[Str],
-}
-
-fn event(line: Str) -> Event {
+// Whether a watch line is a change worth a pass: anything but a BOOKMARK,
+// which only marks a version. (An ERROR event never gets here: it ends the
+// watch, and `watch` returns its code.)
+fn changed(line: Str) -> Bool {
     let parsed: Result[WatchLine, Str] = json.decode(line)
     match parsed {
-        Err(_) => Ended("a line that is not a watch event"),
-        Ok(w) => match w.kind {
-            Some("ERROR") => Ended(w.object?.message ?? "an error from the API server"),
-            Some("BOOKMARK") => Bookmark,
-            _ => Change,
-        },
+        Ok(w) => w.kind != Some("BOOKMARK"),
+        Err(_) => true,
     }
 }
 
 // Watch `path` for good, with a wake-up for each change. A watch that ends is
-// started again, and begins with an event for everything there, so nothing
-// is missed.
+// started again from the last version it saw; when that version is too old
+// (410), it starts from the latest, with an event for everything there, so
+// nothing is missed.
 fn watch(log: Log, mut k: kube.Client, path: Str, wake: Chan[()], clock: Clock) {
+    let mut version = ""
     while true {
-        let r = k.watch(path, "", |line| {
-            match event(line) {
-                Change => {
-                    wake.send(())
-                    true
-                },
-                Bookmark => true,
-                Ended(why) => {
-                    log("watch {path}: {why}")
-                    false
-                },
+        let r = k.watch(path, version, |line| {
+            if changed(line) {
+                wake.send(())
             }
+            true
         })
-        match r {
-            Ok(code) if code < 300 => (),
-            Ok(code) => log("watch {path}: {code}"),
-            Err(e) => log("watch {path}: {e.message()}"),
+        version = match r {
+            Ok(w) if w.status < 300 => w.resource_version,
+            Ok(w) => {
+                log("watch {path}: {w.status} {w.message}")
+                if w.status == 410 { "" } else { w.resource_version }
+            },
+            Err(e) => {
+                log("watch {path}: {e.message()}")
+                version
+            },
         }
         clock.sleep(1000)
     }
@@ -436,13 +423,12 @@ test "the objects" {
 }
 
 test "watch events" for (line, want) in [
-    (`{"type": "MODIFIED", "object": {"type": "ERROR"}}`, Change),
-    (`{"type": "ERROR", "object": {"message": "too old"}}`, Ended("too old")),
-    (`{"type": "ERROR", "object": {}}`, Ended("an error from the API server")),
-    (`{"type": "BOOKMARK"}`, Bookmark),
-    ("not json", Ended("a line that is not a watch event")),
+    (`{"type": "MODIFIED", "object": {"type": "ERROR"}}`, true),
+    (`{"type": "ADDED", "object": {}}`, true),
+    (`{"type": "BOOKMARK"}`, false),
+    ("not json", true),
 ] {
-    assert_eq(event(line), want)
+    assert_eq(changed(line), want)
 }
 
 test "a namespace made by anyone else is not ours" {
