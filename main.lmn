@@ -1,16 +1,26 @@
-// A Kubernetes operator that gives out temporary namespaces. For each
-// Sandbox resource (deploy/crd.yaml) it keeps
+// A Kubernetes operator that runs sandboxes. For each Sandbox resource
+// (deploy/crd.yaml) it keeps
 //
-//   Namespace      sandbox-NAME  owned by the Sandbox
-//   ResourceQuota  sandbox       in it, from spec.cpu, spec.memory, spec.pods
+//   Namespace      sandbox-NAME  owned by the Sandbox, with the "restricted"
+//                                Pod Security Standard enforced
+//   NetworkPolicy  sandbox       in it: no traffic but between its own pods,
+//                                and out to what spec.egress names
 //   LimitRange     sandbox       in it, from spec.containerCpu, .containerMemory:
 //                                the limits of a container that sets none, since
 //                                the quota refuses a pod without limits
+//   ResourceQuota  sandbox       in it, from spec.cpu, spec.memory, spec.pods
+//   RoleBinding    sandbox       in it, for spec.users and spec.groups
+//   Pod            sandbox       in it, when there is a spec.pod. It is made
+//                                last, so it never runs without the others
 //
 // and, spec.ttlMinutes after the Sandbox was created, deletes the Sandbox.
 // Kubernetes then collects the namespace, and everything in it, through its
 // owner reference: the operator itself never deletes a namespace, and one
 // it did not make is left alone.
+//
+// The status follows the pod, with a Ready condition, and each change of the
+// condition's reason is an Event. A pod that has ended stays ended: its
+// Sandbox keeps the exit code until its time is up.
 //
 // The resource is a struct, read with json.from_value, and what to do about
 // it is decided by functions that take the time, so the tests need neither a
@@ -21,16 +31,19 @@
 // Outside a cluster, where PORT is the API server's (`kubectl config view
 // --minify` shows it):
 //
-//   kubectl apply -f deploy/crd.yaml
+//   kubectl apply -f deploy/crd.yaml -f deploy/user-role.yaml
 //   limen run main.lmn --grant fs=$HOME/.kube:ro --grant net=127.0.0.1:PORT
 //   kubectl apply -f deploy/sample.yaml    (in another terminal)
 //
 // In a cluster it connects with its service account; deploy/operator.yaml
-// runs it there. `-- once` makes one pass and exits.
+// runs two replicas there, of which the one holding the Lease acts. `-- once`
+// makes one pass and exits.
+use http
 use json
 use k8s
 use kube
 use time
+use url
 
 // ---------- the resource ----------
 
@@ -47,12 +60,36 @@ struct Spec {
     pods: Int,
     container_cpu: Str @key("containerCpu"),
     container_memory: Str @key("containerMemory"),
+    users: List[Str],
+    groups: List[Str],
+    egress: List[Egress],
+    pod: Option[Program],
 }
 
+// Somewhere the sandbox may connect to: over TCP to `ports`, or in any way
+// when there are none.
+struct Egress {
+    cidr: Str,
+    ports: List[Int],
+}
+
+// What the sandbox runs.
+struct Program {
+    image: Str,
+    command: List[Str],
+    args: List[Str],
+    env: List[k8s.EnvVar],
+    run_as_user: Int @key("runAsUser"),
+}
+
+// The fields v0.1.0 did not write are Options, so its Sandboxes still read.
 struct Status {
     namespace: Str,
     expires_at: Str @key("expiresAt"),
     message: Str,
+    phase: Option[Str],
+    exit_code: Option[Int] @key("exitCode"),
+    conditions: Option[List[k8s.Condition]],
 }
 
 fn name_of(s: Sandbox) -> Str {
@@ -74,10 +111,10 @@ enum Step {
     Gone,         // it is being deleted already
     Invalid(Str),  // it gets no namespace, only a message
     Expire,       // its time is up
-    Keep(Int),    // its namespace should exist, until this time in ms
+    Keep(Int[ms]),  // its namespace should exist, until this time in ms
 }
 
-fn step(s: Sandbox, now: Int) -> Step {
+fn step(s: Sandbox, now: Int[ms]) -> Step {
     if s.metadata.deletion_timestamp != None {
         return Gone
     }
@@ -108,13 +145,26 @@ fn labels() -> Map[Str, Str] {
     m
 }
 
+// The API server refuses a pod in the namespace that is not "restricted":
+// one that runs as root, say, or mounts the node's files.
+fn namespace_labels() -> Map[Str, Str] {
+    let mut m = labels()
+    m["pod-security.kubernetes.io/enforce"] = "restricted"
+    m
+}
+
+// The metadata of an object in the sandbox's namespace.
+fn inside(s: Sandbox) -> Option[k8s.ObjectMeta] {
+    Some(k8s.object_meta(name: Some("sandbox"), namespace: Some(namespace_name(s)), labels: Some(labels())))
+}
+
 // With `uid`, an apply is for that very namespace: the API server refuses
 // it (422) when the one there now is another, and (409) when there is none.
 fn namespace(s: Sandbox, uid: Option[Str] = None) -> k8s.Namespace {
     k8s.namespace(metadata: Some(k8s.object_meta(
         name: Some(namespace_name(s)),
         uid: uid,
-        labels: Some(labels()),
+        labels: Some(namespace_labels()),
         owner_references: Some([k8s.owner_reference("limen.dev/v1", "Sandbox", name_of(s), uid_of(s), controller: Some(true))]),
     )))
 }
@@ -125,7 +175,7 @@ fn quota(s: Sandbox) -> k8s.ResourceQuota {
     hard["limits.memory"] = s.spec.memory
     hard["pods"] = s.spec.pods.to_str()
     k8s.resource_quota(
-        metadata: Some(k8s.object_meta(name: Some("sandbox"), namespace: Some(namespace_name(s)), labels: Some(labels()))),
+        metadata: inside(s),
         spec: Some(k8s.resource_quota_spec(hard: Some(hard))),
     )
 }
@@ -135,9 +185,93 @@ fn limits(s: Sandbox) -> k8s.LimitRange {
     default["cpu"] = s.spec.container_cpu
     default["memory"] = s.spec.container_memory
     k8s.limit_range(
-        metadata: Some(k8s.object_meta(name: Some("sandbox"), namespace: Some(namespace_name(s)), labels: Some(labels()))),
+        metadata: inside(s),
         spec: Some(k8s.limit_range_spec([k8s.limit_range_item("Container", default: Some(default))])),
     )
+}
+
+// The cloud's metadata service hands the node's credentials to whoever asks,
+// so "everywhere" does not include it.
+fn except(cidr: Str) -> Option[List[Str]] {
+    match cidr {
+        "0.0.0.0/0" => Some(["169.254.0.0/16"]),
+        "::/0" => Some(["fd00:ec2::254/128"]),
+        _ => None,
+    }
+}
+
+fn port(n: Int, protocol: Str = "TCP") -> k8s.NetworkPolicyPort {
+    k8s.network_policy_port(port: Some(k8s.port(n)), protocol: Some(protocol))
+}
+
+// The cluster's DNS, which a sandbox that may connect to nothing does not
+// get: a lookup is a way out too.
+fn dns() -> k8s.NetworkPolicyEgressRule {
+    let mut system = map()
+    system["kubernetes.io/metadata.name"] = "kube-system"
+    let there = k8s.network_policy_peer(namespace_selector: Some(k8s.label_selector(match_labels: Some(system))))
+    k8s.network_policy_egress_rule(ports: Some([port(53, "UDP"), port(53)]), to: Some([there]))
+}
+
+fn network(s: Sandbox) -> k8s.NetworkPolicy {
+    // every pod: in a peer, those of the namespace
+    let all = Some(k8s.label_selector())
+    let itself = [k8s.network_policy_peer(pod_selector: all)]
+    let mut out = [k8s.network_policy_egress_rule(to: Some(itself))]
+    if !s.spec.egress.is_empty() {
+        out.push(dns())
+    }
+    for e in s.spec.egress {
+        out.push(k8s.network_policy_egress_rule(
+            ports: if e.ports.is_empty() { None } else { Some(e.ports.map(|n| port(n))) },
+            to: Some([k8s.network_policy_peer(ip_block: Some(k8s.ip_block(e.cidr, except: except(e.cidr))))]),
+        ))
+    }
+    k8s.network_policy(metadata: inside(s), spec: Some(k8s.network_policy_spec(
+        pod_selector: all,
+        policy_types: Some(["Ingress", "Egress"]),
+        ingress: Some([k8s.network_policy_ingress_rule(from: Some(itself))]),
+        egress: Some(out),
+    )))
+}
+
+// Who may use the sandbox. It exists even for no one, so that taking the last
+// user out of the spec takes their access away.
+fn access(s: Sandbox) -> k8s.RoleBinding {
+    let rbac = "rbac.authorization.k8s.io"
+    let named = |kind: Str, names: List[Str]| names.map(|n| k8s.subject(kind, n, api_group: Some(rbac)))
+    k8s.role_binding(
+        k8s.role_ref("ClusterRole", "limen-sandbox-user", api_group: Some(rbac)),
+        metadata: inside(s),
+        subjects: Some(named("User", s.spec.users) + named("Group", s.spec.groups)),
+    )
+}
+
+fn pod(s: Sandbox, p: Program) -> k8s.Pod {
+    let given = |xs: List[Str]| if xs.is_empty() { None } else { Some(xs) }
+    let main = k8s.container(
+        "sandbox",
+        image: Some(p.image),
+        command: given(p.command),
+        args: given(p.args),
+        env: Some(p.env),
+        security_context: Some(k8s.security_context(
+            allow_privilege_escalation: Some(false),
+            capabilities: Some(k8s.capabilities(drop: Some(["ALL"]))),
+        )),
+    )
+    k8s.pod(metadata: inside(s), spec: Some(k8s.pod_spec(
+        [main],
+        restart_policy: Some("Never"),
+        // no way to the API server, and no list of the services there
+        automount_service_account_token: Some(false),
+        enable_service_links: Some(false),
+        security_context: Some(k8s.pod_security_context(
+            run_as_non_root: Some(true),
+            run_as_user: Some(p.run_as_user),
+            seccomp_profile: Some(k8s.seccomp_profile("RuntimeDefault")),
+        )),
+    )))
 }
 
 // Whether a namespace that exists was made for this very sandbox: the uid
@@ -145,6 +279,111 @@ fn limits(s: Sandbox) -> k8s.LimitRange {
 fn owned(ns: k8s.Namespace, s: Sandbox) -> Bool {
     let owners = ns.metadata?.owner_references ?? []
     owners.any(|o| o.uid == uid_of(s))
+}
+
+// ---------- how it is going ----------
+
+// How a sandbox is doing, for its status: `phase` is its pod's, or Active for
+// a sandbox without one; `reason` is the Ready condition's.
+struct State {
+    phase: Str,
+    ready: Bool,
+    reason: Str,
+    message: Str,
+    exit_code: Option[Int],
+}
+
+// What `state_of` reads of a pod. Decoding a whole k8s.Pod, with every kind of
+// volume and probe, would double the time the operator takes to build.
+struct Pod {
+    status: Option[PodStatus],
+}
+
+struct PodStatus {
+    phase: Option[Str],
+    message: Option[Str],
+    reason: Option[Str],
+    conditions: Option[List[k8s.PodCondition]],
+    container_statuses: Option[List[ContainerStatus]] @key("containerStatuses"),
+}
+
+struct ContainerStatus {
+    state: Option[k8s.ContainerState],
+}
+
+fn state_of(p: Pod) -> State {
+    let phase = p.status?.phase ?? "Pending"
+    let now = p.status?.container_statuses?.first()?.state
+    let ended = now?.terminated
+    let message = match phase {
+        "Running" => "ready",
+        "Succeeded" => "finished",
+        "Failed" => first_of([p.status?.message, ended?.reason, p.status?.reason], "failed"),
+        // ImagePullBackOff, say; or why it has no node
+        _ => first_of([now?.waiting?.reason, unscheduled(p)], "starting"),
+    }
+    State { phase, ready: phase == "Running", reason: "Pod{phase}", message, exit_code: ended.map(|t| t.exit_code) }
+}
+
+fn first_of(said: List[Option[Str]], otherwise: Str) -> Str {
+    for s in said {
+        if let Some(text) = s {
+            return text
+        }
+    }
+    otherwise
+}
+
+fn unscheduled(p: Pod) -> Option[Str] {
+    let c = (p.status?.conditions ?? []).find(|c| c.type == "PodScheduled" && c.status == "False")
+    c?.message
+}
+
+fn is_over(phase: Str) -> Bool {
+    phase == "Succeeded" || phase == "Failed"
+}
+
+// The phase as last written. What goes wrong with a sandbox changes its
+// condition and not this, so a pod known to have ended is not run again.
+fn phase_of(s: Sandbox) -> Str {
+    s.status?.phase ?? "Pending"
+}
+
+fn trouble(s: Sandbox, reason: Str, message: Str) -> State {
+    State { phase: phase_of(s), ready: false, reason, message, exit_code: s.status?.exit_code }
+}
+
+fn ready_condition(s: Sandbox) -> Option[k8s.Condition] {
+    (s.status?.conditions ?? []).find(|c| c.type == "Ready")
+}
+
+fn status_for(s: Sandbox, st: State, namespace: Str, expires_at: Str, now: Int[ms]) -> Status {
+    let ready = if st.ready { "True" } else { "False" }
+    // the time is that of the last change between True and False
+    let since = match ready_condition(s) {
+        Some(c) if c.status == ready => c.last_transition_time,
+        _ => time.iso(now),
+    }
+    let c = k8s.condition(since, st.message, st.reason, ready, "Ready", observed_generation: s.metadata.generation)
+    Status { namespace, expires_at, message: st.message, phase: Some(st.phase), exit_code: st.exit_code, conditions: Some([c]) }
+}
+
+// An Event about the Sandbox, shown by `kubectl describe sandbox`. One about
+// an object without a namespace goes in "default".
+fn event(s: Sandbox, reason: Str, message: Str, now: Int[ms]) -> k8s.Event {
+    let bad = ["Invalid", "NamespaceTaken", "ReconcileError", "PodFailed"].contains(reason)
+    let at = Some(time.iso(now))
+    k8s.event(
+        k8s.object_reference(api_version: Some("limen.dev/v1"), kind: Some("Sandbox"), name: s.metadata.name, uid: s.metadata.uid),
+        k8s.object_meta(generate_name: Some("{name_of(s)}."), namespace: Some("default")),
+        type: Some(if bad { "Warning" } else { "Normal" }),
+        reason: Some(reason),
+        message: Some(message),
+        count: Some(1),
+        first_timestamp: at,
+        last_timestamp: at,
+        source: Some(k8s.event_source(component: Some("limen-sandbox-operator"))),
+    )
 }
 
 // ---------- talking to the API server ----------
@@ -174,42 +413,79 @@ fn find_or_create(mut k: kube.Client, ns: k8s.Namespace) -> Result[k8s.Namespace
     json.from_value(v).map_error(|e| "{path}: {e}")
 }
 
-// Make the namespace, its limits and its quota as they should be; the message
-// for the status comes back.
-fn keep(mut k: kube.Client, s: Sandbox) -> Result[Str, Str] {
+// Make the sandbox's objects as they should be, the pod last; how it is doing
+// comes back.
+fn keep(mut k: kube.Client, s: Sandbox) -> Result[State, Str] {
     let there = find_or_create(mut k, namespace(s))?
     if !owned(there, s) {
-        return Ok("{namespace_name(s)} exists and is not this sandbox's")
+        return Ok(trouble(s, "NamespaceTaken", "{namespace_name(s)} exists and is not this sandbox's"))
     }
     let ns = namespace(s, uid: there.metadata?.uid)
-    call("apply {ns.path()}", k.apply(ns.path(), "limen-sandbox-operator", json.to_value(ns)))?
+    let n = network(s)
     let l = limits(s)
-    call("apply {l.path()}", k.apply(l.path(), "limen-sandbox-operator", json.to_value(l)))?
     let q = quota(s)
-    call("apply {q.path()}", k.apply(q.path(), "limen-sandbox-operator", json.to_value(q)))?
-    Ok("ready")
+    let a = access(s)
+    for (path, body) in [
+        (ns.path(), json.to_value(ns)),
+        (n.path(), json.to_value(n)),
+        (l.path(), json.to_value(l)),
+        (q.path(), json.to_value(q)),
+        (a.path(), json.to_value(a)),
+    ] {
+        call("apply {path}", k.apply(path, "limen-sandbox-operator", body))?
+    }
+    match s.spec.pod {
+        None => Ok(State { phase: "Active", ready: true, reason: "NamespaceReady", message: "ready", exit_code: None }),
+        Some(p) => run_pod(mut k, s, pod(s, p)),
+    }
+}
+
+// The sandbox's pod as it is, made if there is none. One that has ended is
+// not made again, even when it has been deleted since.
+fn run_pod(mut k: kube.Client, s: Sandbox, p: k8s.Pod) -> Result[State, Str] {
+    let path = p.path()
+    let v = match k.get(path) {
+        Ok((404, _)) if is_over(phase_of(s)) => {
+            return Ok(trouble(s, "Pod{phase_of(s)}", s.status?.message ?? ""))
+        },
+        Ok((404, _)) => call("create {path}", k.create("/api/v1/namespaces/{namespace_name(s)}/pods", "limen-sandbox-operator", json.to_value(p)))?,
+        r => call("get {path}", r)?,
+    }
+    let got: Pod = json.from_value(v).map_error(|e| "{path}: {e}")?
+    Ok(state_of(got))
 }
 
 type Log = fn(Str) -> ()
 
-fn set_status(log: Log, mut k: kube.Client, s: Sandbox, want: Status) -> Result[(), Str] {
+// An Event is only news: one that cannot be written stops nothing.
+fn tell(log: Log, mut k: kube.Client, s: Sandbox, reason: Str, message: Str, now: Int[ms]) {
+    log("{name_of(s)}: {reason}: {message}")
+    let e = json.to_value(event(s, reason, message, now))
+    if let Err(why) = call("event for {name_of(s)}", k.create("/api/v1/namespaces/default/events", "limen-sandbox-operator", e)) {
+        log(why)
+    }
+}
+
+fn set_status(log: Log, mut k: kube.Client, s: Sandbox, st: State, want: Status, now: Int[ms]) -> Result[(), Str] {
     if s.status == Some(want) {
         return Ok(())
     }
     let patch = json.Obj([json.field("status", json.to_value(want))])
     call("status {name_of(s)}", k.patch_status(path_of(s), patch))?
-    log("{name_of(s)}: {want.message}")
+    if ready_condition(s).map(|c| c.reason) != Some(st.reason) {
+        tell(log, mut k, s, st.reason, st.message, now)
+    }
     Ok(())
 }
 
-// Bring one sandbox to where it should be. The time it expires comes back
-// when it has one.
-fn reconcile(log: Log, mut k: kube.Client, s: Sandbox, now: Int) -> Result[Option[Int], Str] {
+// Bring one sandbox to where it should be, and say when to look at it again.
+fn reconcile(log: Log, mut k: kube.Client, s: Sandbox, now: Int[ms]) -> Result[kube.Outcome, Str] {
     match step(s, now) {
-        Gone => Ok(None),
+        Gone => Ok(kube.Synced),
         Invalid(why) => {
-            set_status(log, mut k, s, Status { namespace: "", expires_at: "", message: "invalid: {why}" })?
-            Ok(None)
+            let st = trouble(s, "Invalid", "invalid: {why}")
+            set_status(log, mut k, s, st, status_for(s, st, "", "", now), now)?
+            Ok(kube.Synced)
         },
         Expire => {
             // this sandbox alone, not one made since with its name
@@ -217,53 +493,60 @@ fn reconcile(log: Log, mut k: kube.Client, s: Sandbox, now: Int) -> Result[Optio
                 Ok((404, _)) | Ok((409, _)) => log("{name_of(s)}: expired, and already gone"),
                 r => {
                     call("delete {name_of(s)}", r)?
-                    log("{name_of(s)}: expired and deleted")
+                    tell(log, mut k, s, "Expired", "its {s.spec.ttl_minutes} minutes are up", now)
                 },
             }
-            Ok(None)
+            Ok(kube.Synced)
         },
         Keep(until) => {
             // an error is the sandbox's status too, so whoever made it sees why
-            let message = match keep(mut k, s) {
-                Ok(m) => m,
-                Err(e) => "error: {e}",
+            let (st, next) = match keep(mut k, s) {
+                Ok(st) => (st, kube.RequeueAfter(look_again(until, now))),
+                Err(e) => (trouble(s, "ReconcileError", "error: {e}"), kube.Retry),
             }
-            set_status(log, mut k, s, Status { namespace: namespace_name(s), expires_at: time.iso(until), message })?
-            Ok(Some(until))
+            set_status(log, mut k, s, st, status_for(s, st, namespace_name(s), time.iso(until), now), now)?
+            Ok(next)
         },
     }
 }
 
-// One pass over every sandbox. How long to wait for the next one comes back:
-// a minute, or less when a sandbox expires sooner.
-fn pass(log: Log, mut k: kube.Client, clock: Clock) -> Result[Int, Str] {
-    let list = call("list sandboxes", k.list("/apis/limen.dev/v1/sandboxes"))?
-    let now = clock.now_ms()
-    let mut ends = []
-    for item in (list.get("items") ?? json.Null).as_list() ?? [] {
-        let parsed: Result[Sandbox, Str] = json.from_value(item)
-        // one broken sandbox does not stop the others; the next pass retries
-        let done = match parsed {
-            Err(e) => Err("skipped a Sandbox: {e}"),
-            Ok(s) => reconcile(log, mut k, s, now).map_error(|e| "{name_of(s)}: {e}"),
-        }
-        match done {
-            Err(e) => log(e),
-            Ok(Some(until)) => ends.push(until),
-            Ok(None) => (),
-        }
-    }
-    Ok(wait_for(ends, clock.now_ms()))
+// Changes come through the watches, so this is for when it expires, and every
+// five minutes in case a change was missed.
+fn look_again(until: Int[ms], now: Int[ms]) -> Int[ms] {
+    (until - now).max(0ms).min(5min)
 }
 
-fn wait_for(ends: List[Int], now: Int) -> Int {
-    let mut wait = time.minutes(1)
-    for end in ends {
-        if end - now < wait {
-            wait = end - now
+// Reconcile the sandbox `name`, as `kube.work` asks.
+fn sync(log: Log, mut k: kube.Client, name: Str, clock: Clock) -> kube.Outcome {
+    let path = "/apis/limen.dev/v1/sandboxes/{url.encode(name)}"
+    let done = match k.get(path) {
+        Ok((404, _)) => Ok(kube.Synced),
+        r => sync_item(log, mut k, call("get {path}", r), clock.now_ms()),
+    }
+    match done {
+        Ok(next) => next,
+        Err(e) => {
+            log("{name}: {e}")
+            kube.Retry
+        },
+    }
+}
+
+fn sync_item(log: Log, mut k: kube.Client, item: Result[json.Value, Str], now: Int[ms]) -> Result[kube.Outcome, Str] {
+    let s: Sandbox = json.from_value(item?).map_error(|e| "not a Sandbox: {e}")?
+    reconcile(log, mut k, s, now)
+}
+
+// One pass over every sandbox, for `-- once`.
+fn pass(log: Log, mut k: kube.Client, clock: Clock) -> Result[(), Str] {
+    let list = call("list sandboxes", k.list("/apis/limen.dev/v1/sandboxes"))?
+    for item in (list.get("items") ?? json.Null).as_list() ?? [] {
+        // one broken sandbox does not stop the others
+        if let Err(e) = sync_item(log, mut k, Ok(item), clock.now_ms()) {
+            log(e)
         }
     }
-    if wait < 0 { 0 } else { wait }
+    Ok(())
 }
 
 // ---------- the loop ----------
@@ -276,35 +559,55 @@ fn watched() -> List[Str] {
         "/api/v1/namespaces?{mine}",
         "/api/v1/limitranges?{mine}",
         "/api/v1/resourcequotas?{mine}",
+        "/api/v1/pods?{mine}",
+        "/apis/networking.k8s.io/v1/networkpolicies?{mine}",
+        "/apis/rbac.authorization.k8s.io/v1/rolebindings?{mine}",
     ]
 }
 
 // A watch line, as much of it as the loop reads.
 struct WatchLine {
     kind: Option[Str] @key("type"),
+    object: Option[Changed],
 }
 
-// Whether a watch line is a change worth a pass: anything but a BOOKMARK,
-// which only marks a version. (An ERROR event never gets here: it ends the
-// watch, and `watch` returns its code.)
-fn changed(line: Str) -> Bool {
+struct Changed {
+    kind: Option[Str],
+    metadata: Option[k8s.ObjectMeta],
+}
+
+fn in_namespace(ns: Str) -> Option[Str] {
+    if ns.starts_with("sandbox-") { Some(ns.slice(8, ns.len())) } else { None }
+}
+
+// The sandbox that a watch line is about, if it is about one. A BOOKMARK only
+// marks a version. (An ERROR event never gets here: it ends the watch, and
+// `watch` returns its code.)
+fn sandbox_of(line: Str) -> Option[Str] {
     let parsed: Result[WatchLine, Str] = json.decode(line)
-    match parsed {
-        Ok(w) => w.kind != Some("BOOKMARK"),
-        Err(_) => true,
+    let event = match parsed {
+        Ok(w) if w.kind != Some("BOOKMARK") => w,
+        _ => { return None },
+    }
+    let meta = event.object?.metadata
+    let name = meta?.name ?? ""
+    match event.object?.kind ?? "" {
+        "Sandbox" => Some(name),
+        "Namespace" => in_namespace(name),
+        _ => in_namespace(meta?.namespace ?? ""),
     }
 }
 
-// Watch `path` for good, with a wake-up for each change. A watch that ends is
-// started again from the last version it saw; when that version is too old
-// (410), it starts from the latest, with an event for everything there, so
-// nothing is missed.
-fn watch(log: Log, mut k: kube.Client, path: Str, wake: Chan[()], clock: Clock) {
+// Watch `path` for good, sending the name of the sandbox each change is
+// about. A watch that ends is started again from the last version it saw;
+// when that version is too old (410), it starts from the latest, with an
+// event for everything there, so nothing is missed.
+fn watch(log: Log, mut k: kube.Client, path: Str, names: Chan[Str], clock: Clock) {
     let mut version = ""
     while true {
         let r = k.watch(path, version, |line| {
-            if changed(line) {
-                wake.send(())
+            if let Some(name) = sandbox_of(line) {
+                names.send(name)
             }
             true
         })
@@ -319,32 +622,125 @@ fn watch(log: Log, mut k: kube.Client, path: Str, wake: Chan[()], clock: Clock) 
                 version
             },
         }
-        clock.sleep(1000)
+        clock.sleep(1s)
     }
 }
 
-fn run(log: Log, mut k: kube.Client, wake: Chan[()], clock: Clock) {
+// Watch and reconcile until `stop` closes: the watches send the name of each
+// sandbox that changed, and `kube.work` has four workers bring it up to date,
+// a burst of changes to one as one. One that fails is tried again by itself,
+// after 1 s, then 2, up to a minute.
+fn operate(log: Log, k: kube.Client, stop: Chan[()], clock: Clock) {
+    let names: Chan[Str] = channel(256)
+    let _ = group g interleaved until stop.recv() {
+        for path in watched() {
+            g.go(|| {
+                // each task has its own copy of the client
+                let mut mine = k
+                watch(log, mut mine, path, names, clock)
+            })
+        }
+        g.go(|| {
+            let one = |name: Str, _retries: Int| {
+                let mut mine = k
+                sync(log, mut mine, name, clock)
+            }
+            kube.work(clock, names, stop, 4, one, max_ms: 1min)
+        })
+    }
+}
+
+// ---------- leading ----------
+// Replicas take turns through a Lease: one acts, the others wait to take
+// over. The leader renews it every `renew_ms`; another replica takes it once
+// it has gone `kube.lease`'s 15 s without a renewal. A leader that cannot
+// renew it for `give_up_ms` has stopped acting by then, and exits with an
+// error, so Kubernetes starts it again as a follower.
+
+fn renew_ms() -> Int[ms] {
+    2s
+}
+
+fn give_up_ms() -> Int[ms] {
+    10s
+}
+
+// Wait to lead, then operate, until stopped (Ok, the lease given up) or the
+// lease is lost (Err).
+fn follow(log: Log, client: kube.Client, first: kube.Lease, stop: Chan[()], clock: Clock) -> Result[(), Str] {
+    let mut k = client
+    let mut lease = first
+    log("waiting to lead, as {lease.identity()}")
+    if !wait_to_lead(log, mut k, mut lease, stop, clock) {
+        return Ok(())
+    }
+    log("leading, as {lease.identity()}")
+    let quit: Chan[()] = channel(0)
+    let ended: Chan[()] = channel(0)
+    let mut lost = None
+    let worker = k
+    let _ = group g interleaved {
+        g.go(|| {
+            // when the work panics, the renewals end too, and so the program
+            defer ended.close()
+            operate(log, worker, quit, clock)
+        })
+        lost = keep_leading(log, mut k, mut lease, stop, ended, clock)
+        quit.close()
+    }
+    if let Some(why) = lost {
+        return Err(why)
+    }
+    // the work has stopped, so another replica may start at once
+    k.step_down(mut lease, clock.now_ms()).map_error(|e| e.message())
+}
+
+// Try to lead every `renew_ms` until this replica does (true) or `stop`
+// closes (false).
+fn wait_to_lead(log: Log, mut k: kube.Client, mut lease: kube.Lease, stop: Chan[()], clock: Clock) -> Bool {
+    let mut holder = ""
     while true {
-        let wait = match pass(log, mut k, clock) {
-            Ok(ms) => ms,
-            Err(e) => {
-                log("pass failed, trying again: {e}")
-                5000
+        match k.lead(mut lease, clock.now_ms()) {
+            Ok(true) => { return true },
+            Ok(false) => {
+                if lease.holder() != holder {
+                    holder = lease.holder()
+                    log("{holder} leads")
+                }
             },
+            Err(e) => log("lead: {e.message()}"),
         }
         select {
-            wake.recv() => (),
-            clock.after(wait) => (),
-        }
-        // events come in bursts: take all that are waiting, for one pass
-        let mut waiting = true
-        while waiting {
-            waiting = select {
-                e = wake.recv() => e != None,
-                _ => false,
-            }
+            clock.after(renew_ms()) => (),
+            stop.recv() => { return false },
         }
     }
+    false
+}
+
+// Renew the lease every `renew_ms` until `stop` closes, or the work has ended
+// by itself (None), or the lease is lost (Some, why).
+fn keep_leading(log: Log, mut k: kube.Client, mut lease: kube.Lease, stop: Chan[()], ended: Chan[()], clock: Clock) -> Option[Str] {
+    let mut renewed = clock.now_ms()
+    while true {
+        select {
+            clock.after(renew_ms()) => (),
+            stop.recv() => { return None },
+            ended.recv() => { return None },
+        }
+        let now = clock.now_ms()
+        match k.lead(mut lease, now) {
+            Ok(true) => { renewed = now },
+            Ok(false) => { return Some("lost the lease to {lease.holder()}") },
+            Err(e) => {
+                log("renewing the lease: {e.message()}")
+                if now - renewed >= give_up_ms() {
+                    return Some("could not renew the lease for {give_up_ms()}")
+                }
+            },
+        }
+    }
+    None
 }
 
 fn main(root: Root) -> Result[(), IoError] {
@@ -359,20 +755,16 @@ fn main(root: Root) -> Result[(), IoError] {
         pass(log, mut k, clock).map_error(|e| Failed(e))?
         return Ok(())
     }
-    log("watching sandboxes")
-    let wake: Chan[()] = channel(64)
-    let _ = group g interleaved {
-        for path in watched() {
-            g.go(|| {
-                let mut mine = k
-                watch(log, mut mine, path, wake, clock)
-            })
-        }
-        g.go(|| {
-            let mut mine = k
-            run(log, mut mine, wake, clock)
-        })
+    // closes at SIGTERM, which is how Kubernetes stops a pod
+    let stop = root.signals.stop_requested()
+    match root.env.get("POD_NAME") {
+        None => {
+            log("watching sandboxes")
+            operate(log, k, stop, clock)
+        },
+        Some(pod) => follow(log, k, kube.lease(k.namespace(), "sandbox-operator", pod), stop, clock).map_error(|e| Failed(e))?,
     }
+    log("stopped")
     Ok(())
 }
 
@@ -382,12 +774,12 @@ fn main(root: Root) -> Result[(), IoError] {
 fn sample(name: Str) -> Sandbox {
     Sandbox {
         metadata: k8s.object_meta(name: Some(name), uid: Some("uid-1"), creation_timestamp: Some("2026-12-03T10:00:00Z")),
-        spec: Spec { ttl_minutes: 30, cpu: "2", memory: "1Gi", pods: 5, container_cpu: "200m", container_memory: "128Mi" },
+        spec: Spec { ttl_minutes: 30, cpu: "2", memory: "1Gi", pods: 5, container_cpu: "200m", container_memory: "128Mi", users: [], groups: [], egress: [], pod: None },
         status: None,
     }
 }
 
-fn at(hour: Int, minute: Int) -> Int {
+fn at(hour: Int, minute: Int) -> Int[ms] {
     time.date(2026, 12, 3) + time.hours(hour) + time.minutes(minute)
 }
 
@@ -396,7 +788,7 @@ test "a sandbox from the API" {
         "apiVersion": "limen.dev/v1",
         "kind": "Sandbox",
         "metadata": {"name": "a", "uid": "uid-1", "creationTimestamp": "2026-12-03T10:00:00Z"},
-        "spec": {"ttlMinutes": 30, "cpu": "2", "memory": "1Gi", "pods": 5, "containerCpu": "200m", "containerMemory": "128Mi"}
+        "spec": {"ttlMinutes": 30, "cpu": "2", "memory": "1Gi", "pods": 5, "containerCpu": "200m", "containerMemory": "128Mi", "users": [], "groups": [], "egress": []}
     }`
     let got: Result[Sandbox, Str] = json.decode(text)
     assert_eq(got, Ok(sample("a")))
@@ -422,13 +814,15 @@ test "the objects" {
     assert_eq(limits(s).spec?.limits.first()?.default?.get("cpu"), Some("200m"))
 }
 
-test "watch events" for (line, want) in [
-    (`{"type": "MODIFIED", "object": {"type": "ERROR"}}`, true),
-    (`{"type": "ADDED", "object": {}}`, true),
-    (`{"type": "BOOKMARK"}`, false),
-    ("not json", true),
+test "the sandbox a change is about" for (line, want) in [
+    (`{"type": "MODIFIED", "object": {"kind": "Sandbox", "metadata": {"name": "a"}}}`, Some("a")),
+    (`{"type": "DELETED", "object": {"kind": "Namespace", "metadata": {"name": "sandbox-a"}}}`, Some("a")),
+    (`{"type": "ADDED", "object": {"kind": "Pod", "metadata": {"name": "sandbox", "namespace": "sandbox-a"}}}`, Some("a")),
+    (`{"type": "ADDED", "object": {"kind": "Pod", "metadata": {"name": "x", "namespace": "other"}}}`, None),
+    (`{"type": "BOOKMARK", "object": {"kind": "Sandbox", "metadata": {}}}`, None),
+    ("not json", None),
 ] {
-    assert_eq(changed(line), want)
+    assert_eq(sandbox_of(line), want)
 }
 
 test "a namespace made by anyone else is not ours" {
@@ -439,11 +833,186 @@ test "a namespace made by anyone else is not ours" {
     assert(!owned(namespace(earlier), s))
 }
 
-test "the wait" for (ends, want) in [
-    ([], 60000),
-    ([at(11, 0)], 60000),
-    ([at(11, 0), at(10, 0) + 1500], 1500),
-    ([at(9, 0)], 0),
+test "when to look again" for (until, want) in [
+    (at(11, 0), 300000ms),
+    (at(10, 0) + 1500ms, 1500ms),
+    (at(9, 0), 0ms),
 ] {
-    assert_eq(wait_for(ends, at(10, 0)), want)
+    assert_eq(look_again(until, at(10, 0)), want)
+}
+
+test "a status that v0.1.0 wrote still reads" {
+    let got: Result[Status, Str] = json.decode(`{"namespace": "sandbox-a", "expiresAt": "x", "message": "ready"}`)
+    assert_eq(got.map(|s| s.phase), Ok(None))
+}
+
+fn with_egress(egress: List[Egress]) -> List[k8s.NetworkPolicyEgressRule] {
+    let s = sample("a")
+    network({ s with spec: { s.spec with egress } }).spec?.egress ?? []
+}
+
+test "a sandbox reaches only itself, unless told" {
+    let closed = with_egress([])
+    assert_eq(closed.len(), 1)
+    assert_eq(closed[0].to?.first()?.ip_block, None)
+    assert_eq(network(sample("a")).spec?.policy_types, Some(["Ingress", "Egress"]))
+    // itself, the DNS, and what was asked for
+    let open = with_egress([Egress { cidr: "0.0.0.0/0", ports: [443] }, Egress { cidr: "10.0.0.0/8", ports: [] }])
+    assert_eq(open.len(), 4)
+    assert_eq(open[2].to?.first()?.ip_block, Some(k8s.ip_block("0.0.0.0/0", except: Some(["169.254.0.0/16"]))))
+    assert_eq(open[2].ports?.len(), Some(1))
+    assert_eq(open[3].ports, None)
+}
+
+test "access is for the users and groups named, or no one" {
+    let s = sample("a")
+    assert_eq(access(s).subjects, Some([]))
+    let shared = access({ s with spec: { s.spec with users: ["ana"], groups: ["dev"] } })
+    assert_eq((shared.subjects ?? []).map(|x| "{x.kind} {x.name}"), ["User ana", "Group dev"])
+}
+
+fn program() -> Program {
+    Program { image: "busybox", command: ["true"], args: [], env: [], run_as_user: 65532 }
+}
+
+test "the pod is restricted" {
+    let p = pod(sample("a"), program())
+    assert_eq(p.path(), "/api/v1/namespaces/sandbox-a/pods/sandbox")
+    assert_eq(p.spec?.restart_policy, Some("Never"))
+    assert_eq(p.spec?.automount_service_account_token, Some(false))
+    assert_eq(p.spec?.security_context?.run_as_non_root, Some(true))
+    let c = p.spec?.containers.first()
+    assert_eq(c?.security_context?.capabilities?.drop, Some(["ALL"]))
+    // args left out are the image's
+    assert_eq(c?.args, None)
+}
+
+fn pod_with(phase: Str, state: Option[k8s.ContainerState]) -> Pod {
+    Pod { status: Some(PodStatus { phase: Some(phase), message: None, reason: None, conditions: None, container_statuses: Some([ContainerStatus { state }]) }) }
+}
+
+test "the state of a pod" for (p, phase, ready, message, code) in [
+    (Pod { status: None }, "Pending", false, "starting", None),
+    (pod_with("Pending", Some(k8s.container_state(waiting: Some(k8s.container_state_waiting(reason: Some("ErrImagePull")))))), "Pending", false, "ErrImagePull", None),
+    (pod_with("Running", None), "Running", true, "ready", None),
+    (pod_with("Succeeded", Some(k8s.container_state(terminated: Some(k8s.container_state_terminated(0))))), "Succeeded", false, "finished", Some(0)),
+    (pod_with("Failed", Some(k8s.container_state(terminated: Some(k8s.container_state_terminated(137, reason: Some("OOMKilled")))))), "Failed", false, "OOMKilled", Some(137)),
+] {
+    let st = state_of(p)
+    assert_eq((st.phase, st.ready, st.message, st.exit_code), (phase, ready, message, code))
+}
+
+test "an error keeps the phase, and the condition its time" {
+    let s = sample("a")
+    let done = State { phase: "Succeeded", ready: false, reason: "PodSucceeded", message: "finished", exit_code: Some(0) }
+    let before = { s with status: Some(status_for(s, done, "sandbox-a", "", at(10, 1))) }
+    let st = trouble(before, "ReconcileError", "error: x")
+    assert_eq((st.phase, st.exit_code), ("Succeeded", Some(0)))
+    let after = status_for(before, st, "sandbox-a", "", at(10, 9))
+    assert_eq(after.conditions?.first()?.last_transition_time, Some(time.iso(at(10, 1))))
+}
+
+// ---------- tests of the loop ----------
+// An API server on a network in memory, with one sandbox. Time is virtual.
+
+// What the API server has, by path. A write is kept, and noted in `writes`.
+fn fake_api(l: Listener, clock: Clock, stop: Chan[()], objects: Shared[Map[Str, json.Value]], writes: Shared[List[Str]]) {
+    let _ = http.server(clock).serve_until(l, stop, |r| {
+        let path = r.path.split("?")[0]
+        if r.path.contains("watch=") {
+            // the first watch of the sandboxes tells of the one there is
+            if path == "/apis/limen.dev/v1/sandboxes" && !r.path.contains("resourceVersion=") {
+                let one = objects.get().get("{path}/a") ?? json.Null
+                let event = json.Obj([json.field("type", json.Str("ADDED")), json.field("object", one)])
+                return http.text(200, json.stringify(event) + "\n")
+            }
+            clock.sleep(1min)
+            return http.text(200, "")
+        }
+        if r.method == "GET" {
+            return match objects.get().get(path) {
+                Some(v) => http.json(200, json.stringify(v)),
+                None => http.json(404, `{}`),
+            }
+        }
+        let sent = json.parse(r.body) ?? json.Null
+        if !path.contains("/leases") {
+            let _ = writes.update(|all| all + ["{r.method} {path}"])
+        }
+        let name = sent.get("metadata").flat_map(|m| m.get("name")).flat_map(|n| n.as_str()) ?? ""
+        let _ = objects.update(|all| {
+            let mut m = all
+            m[if r.method == "POST" { "{path}/{name}" } else { path }] = sent
+            m
+        })
+        http.json(200, json.stringify(sent))
+    })
+}
+
+fn sandbox_json() -> json.Value {
+    json.parse(`{
+        "kind": "Sandbox",
+        "metadata": {"name": "a", "uid": "uid-1", "resourceVersion": "1", "creationTimestamp": "2099-01-01T00:00:00Z"},
+        "spec": {"ttlMinutes": 30, "cpu": "2", "memory": "1Gi", "pods": 5, "containerCpu": "200m", "containerMemory": "128Mi",
+            "users": [], "groups": [], "egress": [],
+            "pod": {"image": "busybox", "command": [], "args": [], "env": [], "runAsUser": 65532}}
+    }`) ?? panic("bad JSON")
+}
+
+fn holder(objects: Map[Str, json.Value]) -> Str {
+    let lease = objects.get("/apis/coordination.k8s.io/v1/namespaces/sys/leases/sandbox-operator") ?? json.Null
+    lease.get("spec").flat_map(|v| v.get("holderIdentity")).flat_map(|v| v.as_str()) ?? ""
+}
+
+test "the leader makes the pod last, and gives up the lease when stopped" (net: virtual Net, listen: virtual Listen, clock: virtual Clock) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let mut start = map()
+    start["/apis/limen.dev/v1/sandboxes/a"] = sandbox_json()
+    let objects: Shared[Map[Str, json.Value]] = shared(start)
+    let writes: Shared[List[Str]] = shared([])
+    let stop: Chan[()] = channel(0)
+    let closed: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| fake_api(l, clock, closed, objects, writes))
+        g.go(|| {
+            let ended = follow(|_| (), kube.proxy(net, "http://api"), kube.lease("sys", "sandbox-operator", "r1"), stop, clock)
+            assert_eq(ended, Ok(()))
+            closed.close()
+        })
+        while writes.get().len() < 9 {
+            clock.sleep(100ms)
+        }
+        assert_eq(holder(objects.get()), "r1")
+        stop.close()
+    }
+    assert_eq(holder(objects.get()), "")
+    assert_eq(writes.get().take(9), [
+        "POST /api/v1/namespaces",
+        "PATCH /api/v1/namespaces/sandbox-a",
+        "PATCH /apis/networking.k8s.io/v1/namespaces/sandbox-a/networkpolicies/sandbox",
+        "PATCH /api/v1/namespaces/sandbox-a/limitranges/sandbox",
+        "PATCH /api/v1/namespaces/sandbox-a/resourcequotas/sandbox",
+        "PATCH /apis/rbac.authorization.k8s.io/v1/namespaces/sandbox-a/rolebindings/sandbox",
+        "POST /api/v1/namespaces/sandbox-a/pods",
+        "PATCH /apis/limen.dev/v1/sandboxes/a/status",
+        "POST /api/v1/namespaces/default/events",
+    ])
+}
+
+test "a leader that cannot renew the lease stops" (net: virtual Net, listen: virtual Listen, clock: virtual Clock, faults: Faults) {
+    let l = listen.on("api:80") ?? panic("cannot listen")
+    let objects: Shared[Map[Str, json.Value]] = shared(map())
+    let closed: Chan[()] = channel(0)
+    let _ = group g {
+        g.go(|| fake_api(l, clock, closed, objects, shared([])))
+        g.go(|| {
+            let ended = follow(|_| (), kube.proxy(net, "http://api"), kube.lease("sys", "sandbox-operator", "r1"), channel(0), clock)
+            assert(ended.is_err())
+            closed.close()
+        })
+        while holder(objects.get()) == "" {
+            clock.sleep(100ms)
+        }
+        faults.refuse("api:80")
+    }
 }

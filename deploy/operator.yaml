@@ -1,8 +1,9 @@
-# The operator in the cluster, in its own namespace. Its service account may
-# do only what it does: read and delete Sandboxes, patch their status, and
-# read, create and patch namespaces, limit ranges and quotas (server-side
-# apply is a patch, and a create when the object is not there). It cannot
-# delete a namespace: Kubernetes collects them through their owner references.
+# The operator in the cluster, in its own namespace: two replicas, of which the
+# one holding the Lease acts. Its service account may do only what it does:
+# read and delete Sandboxes, patch their status, and read, create and patch
+# what a sandbox is made of (server-side apply is a patch, and a create when
+# the object is not there). It cannot delete a namespace: Kubernetes collects
+# them through their owner references. It needs deploy/user-role.yaml.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -29,6 +30,20 @@ rules:
   - apiGroups: [""]
     resources: [namespaces, limitranges, resourcequotas]
     verbs: [get, list, watch, create, patch]
+  - apiGroups: [""]
+    resources: [pods]
+    verbs: [get, list, watch, create]
+  - apiGroups: [networking.k8s.io]
+    resources: [networkpolicies]
+    verbs: [get, list, watch, create, patch]
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [rolebindings]
+    verbs: [get, list, watch, create, patch]
+  # the one role it may give to anyone
+  - apiGroups: [rbac.authorization.k8s.io]
+    resources: [clusterroles]
+    resourceNames: [limen-sandbox-user]
+    verbs: [bind]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -43,6 +58,56 @@ subjects:
     name: sandbox-operator
     namespace: limen-sandbox-system
 ---
+# the Lease that says which replica acts
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sandbox-operator
+  namespace: limen-sandbox-system
+rules:
+  - apiGroups: [coordination.k8s.io]
+    resources: [leases]
+    verbs: [get, create, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sandbox-operator
+  namespace: limen-sandbox-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sandbox-operator
+subjects:
+  - kind: ServiceAccount
+    name: sandbox-operator
+    namespace: limen-sandbox-system
+---
+# Events about a Sandbox, which has no namespace, go in "default"
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: limen-sandbox-operator-events
+  namespace: default
+rules:
+  - apiGroups: [""]
+    resources: [events]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: limen-sandbox-operator-events
+  namespace: default
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: limen-sandbox-operator-events
+subjects:
+  - kind: ServiceAccount
+    name: sandbox-operator
+    namespace: limen-sandbox-system
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -51,9 +116,7 @@ metadata:
   labels:
     app.kubernetes.io/name: sandbox-operator
 spec:
-  replicas: 1
-  # one at a time: the operator has no leader election
-  strategy: { type: Recreate }
+  replicas: 2
   selector:
     matchLabels:
       app.kubernetes.io/name: sandbox-operator
@@ -67,10 +130,14 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       containers:
         - name: operator
-          image: ghcr.io/alfonsocampodonico/limen-sandbox-operator:v0.1.0
+          image: ghcr.io/alfonsocampodonico/limen-sandbox-operator:v0.2.0
           imagePullPolicy: IfNotPresent
-          # the API server's address, the service account directory and the
-          # two variables naming the address: nothing else
+          # the replica's name in the Lease
+          env:
+            - name: POD_NAME
+              valueFrom: { fieldRef: { fieldPath: metadata.name } }
+          # the API server's address, the service account directory, the two
+          # variables naming the address and the replica's name: nothing else
           args:
             - --grant
             - net=$(KUBERNETES_SERVICE_HOST):$(KUBERNETES_SERVICE_PORT)
@@ -80,6 +147,8 @@ spec:
             - env=KUBERNETES_SERVICE_HOST
             - --grant
             - env=KUBERNETES_SERVICE_PORT
+            - --grant
+            - env=POD_NAME
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false
