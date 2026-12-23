@@ -3,4 +3,4 @@ name = "sandbox_operator"
 description = "A Kubernetes operator that runs sandboxed pods in temporary namespaces"
 
 [dependencies]
-k8s = { path = "packages/k8s" }
+k8s = { git = "https://github.com/AlfonsoCampodonico/limen-k8s.git", tag = "v0.4.0" }

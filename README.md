@@ -97,10 +97,6 @@ limen test main.lmn
 `deploy/operator.yaml` to try it. The tests need neither a cluster nor a clock. The comment at the top of
 `main.lmn` shows how to run it from outside a cluster.
 
-`packages/k8s` is a copy of [limen-k8s](https://github.com/AlfonsoCampodonico/limen-k8s)
-v0.3.0 with its fields made `pub`, which Limen 0.9.4 and later need. It goes
-once a release of limen-k8s has that change.
-
 ## License
 
 MIT or Apache-2.0, at your option.

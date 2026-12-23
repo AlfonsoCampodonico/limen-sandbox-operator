@@ -16,7 +16,6 @@ RUN deb=limen_${LIMEN_VERSION}_$(dpkg --print-architecture).deb \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY limen.toml limen.lock main.lmn ./
-COPY packages packages
 RUN limen build main.lmn -o /sandbox-operator
 
 FROM debian:trixie-slim
