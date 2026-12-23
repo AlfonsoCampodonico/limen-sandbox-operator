@@ -20,6 +20,8 @@ spec:
       additionalPrinterColumns:
         - { name: Namespace, type: string, jsonPath: .status.namespace }
         - { name: Expires, type: string, jsonPath: .status.expiresAt }
+        - { name: Phase, type: string, jsonPath: .status.phase }
+        - { name: Exit, type: integer, jsonPath: .status.exitCode }
         - { name: Status, type: string, jsonPath: .status.message }
       schema:
         openAPIV3Schema:
@@ -28,6 +30,10 @@ spec:
           properties:
             spec:
               type: object
+              # a pod cannot be changed once made, so neither can its spec
+              x-kubernetes-validations:
+                - rule: has(self.pod) == has(oldSelf.pod) && (!has(self.pod) || self.pod == oldSelf.pod)
+                  message: spec.pod cannot be changed; make another Sandbox
               properties:
                 ttlMinutes: { type: integer, default: 60 }
                 cpu: { type: string, default: "2" }
@@ -35,9 +41,79 @@ spec:
                 pods: { type: integer, default: 10, minimum: 0 }
                 containerCpu: { type: string, default: 200m }
                 containerMemory: { type: string, default: 128Mi }
+                # who may use the namespace (deploy/user-role.yaml)
+                users:
+                  type: array
+                  default: []
+                  maxItems: 100
+                  items: { type: string, minLength: 1 }
+                groups:
+                  type: array
+                  default: []
+                  maxItems: 100
+                  items: { type: string, minLength: 1 }
+                # where its pods may connect to; nowhere when empty
+                egress:
+                  type: array
+                  default: []
+                  maxItems: 50
+                  items:
+                    type: object
+                    required: [cidr]
+                    properties:
+                      cidr: { type: string, minLength: 1 }
+                      # TCP; every port and protocol when empty
+                      ports:
+                        type: array
+                        default: []
+                        maxItems: 50
+                        items: { type: integer, minimum: 1, maximum: 65535 }
+                # what it runs; a namespace alone when absent
+                pod:
+                  type: object
+                  required: [image]
+                  properties:
+                    image: { type: string, minLength: 1, maxLength: 1024 }
+                    command:
+                      type: array
+                      default: []
+                      maxItems: 100
+                      items: { type: string, maxLength: 32768 }
+                    args:
+                      type: array
+                      default: []
+                      maxItems: 100
+                      items: { type: string, maxLength: 32768 }
+                    env:
+                      type: array
+                      default: []
+                      maxItems: 100
+                      items:
+                        type: object
+                        required: [name, value]
+                        properties:
+                          name: { type: string, minLength: 1, maxLength: 256 }
+                          value: { type: string, maxLength: 32768 }
+                    runAsUser: { type: integer, default: 65532, minimum: 1 }
             status:
               type: object
               properties:
                 namespace: { type: string }
                 expiresAt: { type: string }
                 message: { type: string }
+                phase: { type: string }
+                exitCode: { type: integer }
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: [type]
+                  items:
+                    type: object
+                    required: [type, status, reason, message, lastTransitionTime]
+                    properties:
+                      type: { type: string }
+                      status: { type: string }
+                      reason: { type: string }
+                      message: { type: string }
+                      lastTransitionTime: { type: string }
+                      observedGeneration: { type: integer }

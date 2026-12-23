@@ -2,7 +2,7 @@
 # only its native binary and OpenSSL.
 #   docker build -t limen-sandbox-operator:dev .
 FROM debian:trixie AS build
-ARG LIMEN_VERSION=0.9.0
+ARG LIMEN_VERSION=0.9.12
 RUN apt-get update && apt-get install -y --no-install-recommends \
       gcc libc6-dev libssl-dev ca-certificates curl git \
     && rm -rf /var/lib/apt/lists/*
@@ -16,6 +16,7 @@ RUN deb=limen_${LIMEN_VERSION}_$(dpkg --print-architecture).deb \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY limen.toml limen.lock main.lmn ./
+COPY packages packages
 RUN limen build main.lmn -o /sandbox-operator
 
 FROM debian:trixie-slim

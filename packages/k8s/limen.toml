@@ -1,0 +1,5 @@
+# limen-k8s v0.3.0 with its fields made `pub`, as Limen 0.9.4 and later need;
+# from packages/k8s of limen-lang 0.9.12. Do not edit it: once limen-k8s has a
+# release with that change, depend on its tag and delete this directory.
+[package]
+name = "k8s"

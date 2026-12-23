@@ -3,5 +3,8 @@ kind: Sandbox
 metadata:
   name: hello
 spec:
-  ttlMinutes: 2
+  ttlMinutes: 5
   memory: 1Gi
+  pod:
+    image: busybox:1.37
+    command: [sh, -c, "echo hello from $(id -u); sleep 60"]
